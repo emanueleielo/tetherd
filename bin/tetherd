@@ -1,0 +1,482 @@
+#!/usr/bin/env bash
+#
+# tetherd — keep your Mac latched onto your iPhone Personal Hotspot.
+#
+# When the Mac drops off the hotspot (the iPhone loses cellular signal, or iOS
+# puts the hotspot to sleep after the last client leaves), tetherd notices and
+# reconnects on its own — retrying relentlessly until it is back online or you
+# stop it.
+#
+# Copyright (c) 2026 Emanuele Ielo
+# Released under the MIT License. See the LICENSE file for details.
+#
+
+set -uo pipefail
+
+# --------------------------------------------------------------------------- #
+# Constants & defaults
+# --------------------------------------------------------------------------- #
+
+readonly TETHERD_VERSION="1.0.0"
+readonly PROGNAME="tetherd"
+readonly LAUNCHD_LABEL="com.tetherd.agent"
+readonly KEYCHAIN_SERVICE="tetherd"
+
+readonly NETWORKSETUP="/usr/sbin/networksetup"
+
+# Tunables (overridable via config file, environment, or CLI flags).
+INTERFACE="${TETHERD_INTERFACE:-en0}"      # Wi-Fi interface
+SSID="${TETHERD_SSID:-}"                    # hotspot network name
+PASSWORD="${TETHERD_PASSWORD:-}"            # hotspot password (or via Keychain)
+INTERVAL="${TETHERD_INTERVAL:-5}"           # seconds between checks while online
+PING_HOST="${TETHERD_PING_HOST:-1.1.1.1}"   # host used to probe real connectivity
+PING_TIMEOUT="${TETHERD_PING_TIMEOUT:-2}"   # seconds before a probe is deemed failed
+FAIL_THRESHOLD="${TETHERD_FAIL_THRESHOLD:-3}" # consecutive failed probes before acting
+
+QUIET=0
+CONFIG_FILE=""
+COMMAND=""
+
+# --------------------------------------------------------------------------- #
+# Logging helpers
+# --------------------------------------------------------------------------- #
+
+_timestamp() { date "+%Y-%m-%d %H:%M:%S"; }
+log()  { [ "$QUIET" -eq 1 ] && return 0; printf '%s  %s\n' "$(_timestamp)" "$(printf '%s' "$*" | tr -d '\000-\037\177')"; }
+warn() { printf '%s  WARN  %s\n' "$(_timestamp)" "$*" >&2; }
+err()  { printf '%s  ERROR %s\n' "$(_timestamp)" "$*" >&2; }
+die()  { err "$*"; exit 1; }
+
+# --------------------------------------------------------------------------- #
+# Environment checks
+# --------------------------------------------------------------------------- #
+
+require_macos() {
+    [ "$(uname -s)" = "Darwin" ] || die "$PROGNAME only runs on macOS."
+    [ -x "$NETWORKSETUP" ] || die "Required tool not found: $NETWORKSETUP"
+}
+
+# Absolute path to this executable (prefers an installed copy on PATH).
+resolve_self() {
+    if command -v "$PROGNAME" >/dev/null 2>&1; then
+        command -v "$PROGNAME"
+        return
+    fi
+    local src="${BASH_SOURCE[0]}"
+    ( cd "$(dirname "$src")" && printf '%s/%s\n' "$(pwd -P)" "$(basename "$src")" )
+}
+
+# --------------------------------------------------------------------------- #
+# Configuration
+# --------------------------------------------------------------------------- #
+
+# Pull the --config value out of the raw arguments before anything else, so the
+# config file is loaded *before* the remaining flags override it.
+prescan_config() {
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --config) CONFIG_FILE="${2:-}"; return ;;
+            *) shift ;;
+        esac
+    done
+}
+
+# Refuse to source a config file that is not owned by the current user or that
+# is group/world-writable (same policy as ssh for ~/.ssh/config). Sourcing an
+# admin-group-writable file from /usr/local/etc would let any admin user inject
+# arbitrary shell code that runs as a login LaunchAgent.
+_safe_to_source() {
+    local f="$1" owner perms
+    owner="$(stat -f '%u' "$f" 2>/dev/null)"
+    perms="$(stat -f '%Mp%Lp' "$f" 2>/dev/null)"
+    [ "$owner" = "$(id -u)" ] || { warn "Ignoring $f: not owned by current user."; return 1; }
+    case "$perms" in *[2367]) warn "Ignoring $f: group/world-writable."; return 1;; esac
+    return 0
+}
+
+# Load the first config file found. Config files are plain shell assignments,
+# e.g.  SSID="My iPhone"
+load_config() {
+    local candidate="$CONFIG_FILE"
+    if [ -z "$candidate" ]; then
+        local c
+        for c in \
+            "$HOME/.config/$PROGNAME/config" \
+            "/usr/local/etc/$PROGNAME/config" \
+            "/opt/homebrew/etc/$PROGNAME/config"
+        do
+            [ -f "$c" ] && { candidate="$c"; break; }
+        done
+    fi
+    [ -n "$candidate" ] && [ -f "$candidate" ] || return 0
+    CONFIG_FILE="$candidate"
+    _safe_to_source "$candidate" || return 0
+    # shellcheck disable=SC1090
+    . "$candidate"
+}
+
+# --------------------------------------------------------------------------- #
+# Argument parsing
+# --------------------------------------------------------------------------- #
+
+# Expand any "--flag=value" into "--flag value" for uniform handling.
+normalize_args() {
+    local out=() a
+    for a in "$@"; do
+        case "$a" in
+            --*=*) out+=("${a%%=*}" "${a#*=}") ;;
+            *)     out+=("$a") ;;
+        esac
+    done
+    if [ ${#out[@]} -gt 0 ]; then printf '%s\n' "${out[@]}"; fi
+}
+
+parse_args() {
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            -h|--help)     COMMAND="help"; shift ;;
+            -V|--version)  COMMAND="version"; shift ;;
+            --quiet)       QUIET=1; shift ;;
+            --ssid)        SSID="${2:-}"; shift 2 ;;
+            --password)    PASSWORD="${2:-}"; shift 2 ;;
+            --interface)   INTERFACE="${2:-}"; shift 2 ;;
+            --interval)    INTERVAL="${2:-}"; shift 2 ;;
+            --ping-host)   PING_HOST="${2:-}"; shift 2 ;;
+            --ping-timeout)   PING_TIMEOUT="${2:-}"; shift 2 ;;
+            --fail-threshold) FAIL_THRESHOLD="${2:-}"; shift 2 ;;
+            --config)         CONFIG_FILE="${2:-}"; shift 2 ;;
+            --)            shift; break ;;
+            -*)            die "Unknown option: $1 (try '$PROGNAME help')" ;;
+            *)
+                if [ -z "$COMMAND" ]; then COMMAND="$1"; shift
+                else die "Unexpected argument: $1"; fi
+                ;;
+        esac
+    done
+    COMMAND="${COMMAND:-run}"
+}
+
+# --------------------------------------------------------------------------- #
+# Connectivity primitives
+# --------------------------------------------------------------------------- #
+
+# True if the internet is actually reachable (association alone is not enough:
+# the iPhone may be associated yet have no cellular signal).
+has_internet() {
+    ping -c 1 -t "$PING_TIMEOUT" "$PING_HOST" >/dev/null 2>&1
+}
+
+# Confirm the connection is really down before acting. A single dropped ICMP
+# packet is normal on a cellular hotspot, so we require FAIL_THRESHOLD probes in
+# a row to fail. Returns 0 (down) only if every probe failed; returns 1 as soon
+# as any probe succeeds.
+confirm_down() {
+    local i=0
+    while [ "$i" -lt "$FAIL_THRESHOLD" ]; do
+        has_internet && return 1
+        i=$((i + 1))
+        [ "$i" -lt "$FAIL_THRESHOLD" ] && sleep 1
+    done
+    return 0
+}
+
+# True if the Wi-Fi interface is currently associated to some network: the link
+# is active and it holds a real (non self-assigned) IPv4 address. This does NOT
+# depend on reading the SSID name, which modern macOS hides from networksetup
+# unless the caller has Location Services permission. When we are associated but
+# have no internet, the upstream (the iPhone's cellular) is down — power-cycling
+# the radio would only thrash it, so the run loop waits instead.
+is_associated() {
+    ifconfig "$INTERFACE" 2>/dev/null | grep -q "status: active" || return 1
+    local ip
+    ip="$(ipconfig getifaddr "$INTERFACE" 2>/dev/null)"
+    [ -n "$ip" ] || return 1
+    case "$ip" in 169.254.*) return 1 ;; esac
+    return 0
+}
+
+# Name of the Wi-Fi network the interface is currently associated with (if any).
+current_ssid() {
+    "$NETWORKSETUP" -getairportnetwork "$INTERFACE" 2>/dev/null \
+        | sed -n 's/^Current Wi-Fi Network: //p'
+}
+
+# Resolve the password from (in order): CLI/config value, then the Keychain.
+resolve_password() {
+    [ -n "$PASSWORD" ] && return 0
+    [ -n "$SSID" ] || return 0
+    command -v security >/dev/null 2>&1 || return 0
+    local p
+    p="$(security find-generic-password -s "$KEYCHAIN_SERVICE" -a "$SSID" -w 2>/dev/null || true)"
+    [ -n "$p" ] && PASSWORD="$p"
+    return 0
+}
+
+# Fast direct re-association. The join command can stall for ~15s when the SSID
+# is not being broadcast, so we run it in the background and poll connectivity,
+# returning as soon as we are back online.
+try_join() {
+    "$NETWORKSETUP" -setairportpower "$INTERFACE" on >/dev/null 2>&1 || true
+    ( "$NETWORKSETUP" -setairportnetwork "$INTERFACE" "$SSID" "$PASSWORD" >/dev/null 2>&1 ) &
+    local pid=$! i
+    for i in 1 2 3; do
+        sleep 2
+        if has_internet; then
+            kill -0 "$pid" 2>/dev/null && kill "$pid" 2>/dev/null || true
+            wait "$pid" 2>/dev/null || true
+            return 0
+        fi
+    done
+    kill -0 "$pid" 2>/dev/null && kill "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+    return 1
+}
+
+# Wake a sleeping hotspot via Instant Hotspot. Cycling Wi-Fi power makes macOS
+# re-contact the iPhone over Bluetooth (requires "Ask to join hotspots:
+# Automatic", Bluetooth on, and the same Apple ID on both devices).
+try_wake() {
+    "$NETWORKSETUP" -setairportpower "$INTERFACE" off >/dev/null 2>&1 || true
+    sleep 1
+    "$NETWORKSETUP" -setairportpower "$INTERFACE" on >/dev/null 2>&1 || true
+    local i
+    for i in 1 2 3 4; do
+        sleep 2
+        if has_internet; then return 0; fi
+    done
+    return 1
+}
+
+# --------------------------------------------------------------------------- #
+# Commands
+# --------------------------------------------------------------------------- #
+
+_log_reconnect() {
+    local method="$1" net
+    net="$(current_ssid)"; net="${net:-$SSID}"
+    log "Reconnected via $method (now on \"$net\")."
+}
+
+validate_config() {
+    case "$INTERVAL"       in ''|*[!0-9]*) die "INTERVAL must be a positive integer";; esac
+    case "$PING_TIMEOUT"   in ''|*[!0-9]*) die "PING_TIMEOUT must be a positive integer";; esac
+    case "$FAIL_THRESHOLD" in ''|*[!0-9]*) die "FAIL_THRESHOLD must be a positive integer";; esac
+    case "$INTERFACE" in
+        en[0-9]|en[0-9][0-9]|utun[0-9]*|utun[0-9][0-9]*|bridge[0-9]*) ;;
+        *) die "INTERFACE must be a valid macOS network device name (e.g. en0)";;
+    esac
+}
+
+cmd_run() {
+    validate_config
+    [ -n "$SSID" ] || die "No hotspot configured. Set 'SSID' in the config file or pass --ssid."
+    resolve_password
+    [ -n "$PASSWORD" ] || warn "No password found; relying on a remembered network / Instant Hotspot."
+
+    trap 'echo; log "Stopped. Bye!"; exit 0' INT TERM
+
+    log "$PROGNAME $TETHERD_VERSION watching \"$SSID\" on $INTERFACE (every ${INTERVAL}s). Press Ctrl-C to stop."
+    "$NETWORKSETUP" -setairportpower "$INTERFACE" on >/dev/null 2>&1 || true
+
+    local online=0
+    while true; do
+        if has_internet; then
+            if [ "$online" -eq 0 ]; then
+                local net; net="$(current_ssid)"
+                log "Online — internet reachable via \"${net:-$SSID}\"."
+                online=1
+            fi
+            sleep "$INTERVAL"
+            continue
+        fi
+
+        # A single probe failed — confirm it's really down before doing anything.
+        # This filters out the routine ICMP packet loss of a cellular hotspot,
+        # which used to trigger needless reconnects and Wi-Fi power cycles.
+        if ! confirm_down; then
+            sleep "$INTERVAL"
+            continue
+        fi
+
+        online=0
+
+        # Associated to a network but no internet: the upstream (the iPhone's
+        # cellular) is down. Reconnecting or power-cycling the radio would not
+        # help and would only thrash it, so we simply wait for signal to return.
+        if is_associated; then
+            log "Associated but no internet (iPhone likely out of range). Waiting for signal..."
+            sleep "$INTERVAL"
+            continue
+        fi
+
+        log "Connection down. Reconnecting..."
+        if try_join; then _log_reconnect "direct association"; online=1; continue; fi
+        if try_wake; then _log_reconnect "Instant Hotspot wake"; online=1; continue; fi
+        log "Hotspot unreachable (iPhone off or no signal). Retrying..."
+        sleep "$INTERVAL"
+    done
+}
+
+cmd_status() {
+    local ssid; ssid="$(current_ssid)"
+    printf '%-12s %s\n' "$PROGNAME:"   "$TETHERD_VERSION"
+    printf '%-12s %s\n' "config:"      "${CONFIG_FILE:-<none>}"
+    printf '%-12s %s\n' "interface:"   "$INTERFACE"
+    printf '%-12s %s\n' "hotspot:"     "${SSID:-<unset>}"
+    printf '%-12s %s\n' "wi-fi now:"   "${ssid:-<not associated>}"
+    if has_internet; then
+        printf '%-12s %s\n' "internet:" "reachable ($PING_HOST)"
+    else
+        printf '%-12s %s\n' "internet:" "UNREACHABLE"
+    fi
+    if launchctl list 2>/dev/null | grep -q "$LAUNCHD_LABEL"; then
+        printf '%-12s %s\n' "service:" "installed & loaded ($LAUNCHD_LABEL)"
+    else
+        printf '%-12s %s\n' "service:" "not loaded"
+    fi
+}
+
+cmd_set_password() {
+    [ -n "$SSID" ] || die "Set the hotspot first (config 'SSID' or --ssid) so the password can be stored for it."
+    command -v security >/dev/null 2>&1 || die "'security' not found; cannot use the Keychain."
+    printf 'Password for hotspot "%s": ' "$SSID"
+    local p; IFS= read -rs p; echo
+    [ -n "$p" ] || die "Empty password; nothing stored."
+    security add-generic-password -U -s "$KEYCHAIN_SERVICE" -a "$SSID" -w "$p" \
+        && log "Password stored in the login Keychain (service=$KEYCHAIN_SERVICE, account=\"$SSID\")."
+}
+
+_xml_escape() { printf '%s' "$1" | sed 's/&/\&amp;/g;s/</\&lt;/g;s/>/\&gt;/g;s/"/\&quot;/g'; }
+
+cmd_install() {
+    [ -n "$CONFIG_FILE" ] && [ -f "$CONFIG_FILE" ] \
+        || die "No config file. Create ~/.config/$PROGNAME/config (or pass --config) before installing the service."
+    case "$CONFIG_FILE" in *$'\n'*|*$'\r'*) die "--config path must not contain newlines.";; esac
+
+    local self plist logfile e_self e_config e_logfile
+    self="$(resolve_self)"
+    plist="$HOME/Library/LaunchAgents/$LAUNCHD_LABEL.plist"
+    logfile="$HOME/Library/Logs/$PROGNAME.log"
+    e_self="$(_xml_escape "$self")"
+    e_config="$(_xml_escape "$CONFIG_FILE")"
+    e_logfile="$(_xml_escape "$logfile")"
+    mkdir -p "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
+
+    cat > "$plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>$LAUNCHD_LABEL</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>$e_self</string>
+        <string>run</string>
+        <string>--config</string>
+        <string>$e_config</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>ThrottleInterval</key>
+    <integer>10</integer>
+    <key>StandardOutPath</key>
+    <string>$e_logfile</string>
+    <key>StandardErrorPath</key>
+    <string>$e_logfile</string>
+</dict>
+</plist>
+EOF
+
+    launchctl bootout "gui/$(id -u)" "$plist" 2>/dev/null || true
+    launchctl bootstrap "gui/$(id -u)" "$plist" 2>/dev/null \
+        || launchctl load -w "$plist" 2>/dev/null \
+        || die "Failed to load the LaunchAgent ($plist)."
+
+    log "Service installed and started: $LAUNCHD_LABEL"
+    log "It will now run at every login. Logs: $logfile"
+}
+
+cmd_uninstall() {
+    local plist="$HOME/Library/LaunchAgents/$LAUNCHD_LABEL.plist"
+    launchctl bootout "gui/$(id -u)" "$plist" 2>/dev/null \
+        || launchctl unload -w "$plist" 2>/dev/null || true
+    rm -f "$plist"
+    log "Service uninstalled: $LAUNCHD_LABEL"
+}
+
+usage() {
+    cat <<EOF
+$PROGNAME $TETHERD_VERSION — keep your Mac latched onto your iPhone Personal Hotspot.
+
+USAGE:
+    $PROGNAME [command] [options]
+
+COMMANDS:
+    run            Watch the connection and reconnect when it drops (default)
+    status         Show current configuration and connection state
+    set-password   Store the hotspot password securely in the macOS Keychain
+    install        Install a LaunchAgent so $PROGNAME runs at login
+    uninstall      Remove the LaunchAgent
+    version        Print the version
+    help           Show this help
+
+OPTIONS:
+    --ssid <name>        Hotspot network name
+    --password <pass>    Hotspot password (prefer 'set-password' + Keychain)
+    --interface <dev>    Wi-Fi interface (default: en0)
+    --interval <secs>    Seconds between checks while online (default: 5)
+    --ping-host <host>   Host used to probe connectivity (default: 1.1.1.1)
+    --ping-timeout <secs>   Seconds before a probe fails (default: 2)
+    --fail-threshold <n>    Consecutive failed probes before reconnecting (default: 3)
+    --config <file>      Path to a config file
+    --quiet              Suppress informational logging
+    -h, --help           Show this help
+    -V, --version        Print the version
+
+CONFIG FILE (shell assignments), searched in order:
+    \$HOME/.config/$PROGNAME/config
+    /usr/local/etc/$PROGNAME/config
+    /opt/homebrew/etc/$PROGNAME/config
+
+EXAMPLES:
+    $PROGNAME --ssid "My iPhone" --password "secret"
+    $PROGNAME set-password
+    $PROGNAME install
+    $PROGNAME status
+EOF
+}
+
+# --------------------------------------------------------------------------- #
+# Entry point
+# --------------------------------------------------------------------------- #
+
+main() {
+    require_macos
+
+    local normalized=()
+    while IFS= read -r line; do normalized+=("$line"); done < <(normalize_args "$@")
+
+    if [ ${#normalized[@]} -gt 0 ]; then set -- "${normalized[@]}"; else set --; fi
+
+    prescan_config "$@"
+    load_config
+    parse_args "$@"
+    [ "${FAIL_THRESHOLD}" -ge 1 ] 2>/dev/null || FAIL_THRESHOLD=1
+
+    case "$COMMAND" in
+        run)          cmd_run ;;
+        status)       cmd_status ;;
+        set-password) cmd_set_password ;;
+        install)      cmd_install ;;
+        uninstall)    cmd_uninstall ;;
+        version)      echo "$PROGNAME $TETHERD_VERSION" ;;
+        help)         usage ;;
+        *)            die "Unknown command: $COMMAND (try '$PROGNAME help')" ;;
+    esac
+}
+
+main "$@"

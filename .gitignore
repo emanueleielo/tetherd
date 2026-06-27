@@ -1,0 +1,10 @@
+# Local configuration may contain a plaintext password — never commit it.
+tetherd.conf
+config
+*.local
+
+# Logs
+*.log
+
+# macOS cruft
+.DS_Store

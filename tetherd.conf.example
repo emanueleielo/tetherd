@@ -1,0 +1,38 @@
+# tetherd configuration file
+#
+# Copy this file to ~/.config/tetherd/config and edit the values below.
+# This is a plain shell file: each line is a VARIABLE="value" assignment.
+#
+#   cp tetherd.conf.example ~/.config/tetherd/config
+#   chmod 600 ~/.config/tetherd/config
+#
+# Only SSID is strictly required. Everything else has sensible defaults.
+
+# Name of your iPhone Personal Hotspot (exactly as it appears in Wi-Fi).
+SSID="My iPhone"
+
+# Hotspot password.
+#
+# RECOMMENDED: leave this empty and store the password in the macOS Keychain
+# instead, so it never sits in plain text:
+#
+#   tetherd set-password
+#
+# If you set it here, make sure the file is readable only by you (chmod 600).
+#PASSWORD=""
+
+# Wi-Fi interface (run `networksetup -listallhardwareports` to find yours).
+#INTERFACE="en0"
+
+# Seconds between connectivity checks while online.
+#INTERVAL="5"
+
+# Host used to probe whether the internet is actually reachable.
+#PING_HOST="1.1.1.1"
+
+# Seconds before a connectivity probe is considered failed.
+#PING_TIMEOUT="2"
+
+# Number of consecutive failed probes required before reconnecting.
+# Increase this to avoid reconnects on momentary cellular packet loss.
+#FAIL_THRESHOLD="3"
