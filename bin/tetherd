@@ -187,7 +187,11 @@ confirm_down() {
 # have no internet, the upstream (the iPhone's cellular) is down — power-cycling
 # the radio would only thrash it, so the run loop waits instead.
 is_associated() {
-    ifconfig "$INTERFACE" 2>/dev/null | grep -q "status: active" || return 1
+    # Capture first, then match: with pipefail, `cmd | grep -q` can report
+    # failure when grep exits early and cmd dies of SIGPIPE.
+    local ifc
+    ifc="$(ifconfig "$INTERFACE" 2>/dev/null)" || return 1
+    grep -q "status: active" <<<"$ifc" || return 1
     local ip
     ip="$(ipconfig getifaddr "$INTERFACE" 2>/dev/null)"
     [ -n "$ip" ] || return 1
@@ -329,7 +333,8 @@ cmd_status() {
     else
         printf '%-12s %s\n' "internet:" "UNREACHABLE"
     fi
-    if launchctl list 2>/dev/null | grep -q "$LAUNCHD_LABEL"; then
+    local jobs; jobs="$(launchctl list 2>/dev/null || true)"
+    if grep -qF "$LAUNCHD_LABEL" <<<"$jobs"; then
         printf '%-12s %s\n' "service:" "installed & loaded ($LAUNCHD_LABEL)"
     else
         printf '%-12s %s\n' "service:" "not loaded"
