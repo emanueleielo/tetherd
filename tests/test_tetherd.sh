@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+#
+# Offline test suite for tetherd. Never touches Wi-Fi: it only sources the
+# script to call pure helpers, or runs commands that exit before any network
+# action. macOS only (tetherd refuses to run elsewhere).
+#
+# Usage: tests/test_tetherd.sh   (or: make test)
+#
+# Snippets passed to in_tetherd are single-quoted on purpose: they expand
+# inside the sourced tetherd shell, not here.
+# shellcheck disable=SC2016
+
+set -u
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+BIN="$ROOT/bin/tetherd"
+SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/tetherd-test.XXXXXX")"
+trap 'rm -rf "$SCRATCH"' EXIT
+
+PASS=0
+FAIL=0
+
+ok()   { PASS=$((PASS + 1)); printf 'ok   %s\n' "$1"; }
+fail() { FAIL=$((FAIL + 1)); printf 'FAIL %s\n' "$1"; }
+
+# assert_status <expected-exit-code> <description> <command...>
+assert_status() {
+    local expected="$1" desc="$2" status
+    shift 2
+    "$@" >/dev/null 2>&1
+    status=$?
+    if [ "$status" -eq "$expected" ]; then ok "$desc"; else fail "$desc (exit $status, want $expected)"; fi
+}
+
+# assert_output_contains <needle> <description> <command...>
+assert_output_contains() {
+    local needle="$1" desc="$2" out
+    shift 2
+    out="$("$@" 2>&1)"
+    case "$out" in
+        *"$needle"*) ok "$desc" ;;
+        *) fail "$desc (output: $out)" ;;
+    esac
+}
+
+# Run tetherd with an isolated HOME so no real config/LaunchAgent is used.
+tetherd() { HOME="$SCRATCH/home" "$BIN" "$@"; }
+mkdir -p "$SCRATCH/home"
+
+# Source the script in a subshell to call one of its functions.
+# usage: in_tetherd '<bash code using tetherd functions>'
+in_tetherd() {
+    HOME="$SCRATCH/home" bash -c '. "$1"; shift; eval "$1"' _ "$BIN" "$1"
+}
+
+if [ "$(uname -s)" != "Darwin" ]; then
+    echo "skip: tetherd tests require macOS"
+    exit 0
+fi
+
+# --- CLI basics -------------------------------------------------------------
+assert_output_contains "tetherd " "version prints the version" tetherd version
+assert_output_contains "USAGE:" "help prints usage" tetherd help
+assert_status 1 "unknown option is rejected" tetherd --bogus
+assert_status 1 "unknown command is rejected" tetherd frobnicate
+assert_status 0 "sourcing the script does not run main" in_tetherd 'true'
+
+# --- Argument parsing -------------------------------------------------------
+assert_output_contains "SSID=My iPhone|INTERVAL=7" "--flag=value and --flag value both parse" \
+    in_tetherd 'n=(); while IFS= read -r l; do n+=("$l"); done < <(normalize_args --ssid="My iPhone" --interval 7 status)
+                parse_args "${n[@]}"; echo "SSID=$SSID|INTERVAL=$INTERVAL"'
+assert_output_contains "COMMAND=run" "command defaults to run" \
+    in_tetherd 'parse_args; echo "COMMAND=$COMMAND"'
+
+# --- Config validation (exits before any network action) -------------------
+assert_status 1 "run without SSID fails" tetherd run
+
+printf 'Tests: %d passed, %d failed\n' "$PASS" "$FAIL"
+[ "$FAIL" -eq 0 ]

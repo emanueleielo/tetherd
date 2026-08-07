@@ -484,4 +484,8 @@ main() {
     esac
 }
 
-main "$@"
+# Run only when executed, not when sourced (the test suite sources this file to
+# exercise individual functions without touching the network).
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+    main "$@"
+fi
