@@ -88,9 +88,15 @@ prescan_config() {
 _safe_to_source() {
     local f="$1" owner perms
     owner="$(stat -f '%u' "$f" 2>/dev/null)"
-    perms="$(stat -f '%Mp%Lp' "$f" 2>/dev/null)"
+    perms="$(stat -f '%Lp' "$f" 2>/dev/null)"   # e.g. 644: owner, group, other
     [ "$owner" = "$(id -u)" ] || { warn "Ignoring $f: not owned by current user."; return 1; }
-    case "$perms" in *[2367]) warn "Ignoring $f: group/world-writable."; return 1;; esac
+    # Reject write permission (bit 2) for group (second-to-last digit) or
+    # other (last digit).
+    case "$perms" in
+        *[2367]?|*[2367]) warn "Ignoring $f: group/world-writable."; return 1;;
+        *[0-7][0-7][0-7]) ;;
+        *) warn "Ignoring $f: cannot read its permissions."; return 1;;
+    esac
     return 0
 }
 

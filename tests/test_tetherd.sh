@@ -75,5 +75,23 @@ assert_output_contains "COMMAND=run" "command defaults to run" \
 # --- Config validation (exits before any network action) -------------------
 assert_status 1 "run without SSID fails" tetherd run
 
+# --- Config file permission policy ----------------------------------------
+CONF="$SCRATCH/conf"
+printf 'SSID="from-config"\n' >"$CONF"
+for mode in 600 644 640 400; do
+    chmod "$mode" "$CONF"
+    assert_status 0 "config with mode $mode is sourced" in_tetherd "_safe_to_source '$CONF'"
+done
+for mode in 660 664 620 602 606 666 777; do
+    chmod "$mode" "$CONF"
+    assert_status 1 "config with mode $mode is refused" in_tetherd "_safe_to_source '$CONF'"
+done
+chmod 664 "$CONF"
+assert_output_contains "SSID=[]" "group-writable --config is not loaded" \
+    in_tetherd "CONFIG_FILE='$CONF'; load_config 2>/dev/null; echo \"SSID=[\$SSID]\""
+chmod 600 "$CONF"
+assert_output_contains "SSID=[from-config]" "private --config is loaded" \
+    in_tetherd "CONFIG_FILE='$CONF'; load_config; echo \"SSID=[\$SSID]\""
+
 printf 'Tests: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
