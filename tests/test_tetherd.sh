@@ -93,5 +93,25 @@ chmod 600 "$CONF"
 assert_output_contains "SSID=[from-config]" "private --config is loaded" \
     in_tetherd "CONFIG_FILE='$CONF'; load_config; echo \"SSID=[\$SSID]\""
 
+# --- set-password never puts the secret in argv ----------------------------
+STUB="$SCRATCH/stub"
+mkdir -p "$STUB"
+cat >"$STUB/security" <<'STUBEOF'
+#!/bin/sh
+# Records its arguments instead of touching the real Keychain.
+printf '%s\n' "$@" >"$SECURITY_ARGS"
+cat >/dev/null
+STUBEOF
+chmod +x "$STUB/security"
+export SECURITY_ARGS="$SCRATCH/security.args"
+printf 's3cret-hotspot-pw\n' | PATH="$STUB:$PATH" HOME="$SCRATCH/home" \
+    "$BIN" set-password --ssid "My iPhone" >/dev/null 2>&1
+if [ -f "$SECURITY_ARGS" ] && ! grep -q 's3cret-hotspot-pw' "$SECURITY_ARGS" \
+    && [ "$(tail -n 1 "$SECURITY_ARGS")" = "-w" ]; then
+    ok "set-password lets security prompt (password not in argv)"
+else
+    fail "set-password lets security prompt (password not in argv)"
+fi
+
 printf 'Tests: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
