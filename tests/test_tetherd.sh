@@ -113,5 +113,28 @@ else
     fail "set-password lets security prompt (password not in argv)"
 fi
 
+# --- install writes a LaunchAgent with absolute paths ----------------------
+cat >"$STUB/launchctl" <<'STUBEOF'
+#!/bin/sh
+exit 0
+STUBEOF
+chmod +x "$STUB/launchctl"
+mkdir -p "$SCRATCH/work"
+printf 'SSID="x"\n' >"$SCRATCH/work/my.conf"
+chmod 600 "$SCRATCH/work/my.conf"
+PLIST="$SCRATCH/home/Library/LaunchAgents/com.tetherd.agent.plist"
+(cd "$SCRATCH/work" && PATH="$STUB:$PATH" HOME="$SCRATCH/home" "$BIN" install --config my.conf >/dev/null 2>&1)
+WORK_REAL="$(cd "$SCRATCH/work" && pwd -P)"
+if [ -f "$PLIST" ] && grep -q "<string>$WORK_REAL/my.conf</string>" "$PLIST"; then
+    ok "install stores an absolute --config path"
+else
+    fail "install stores an absolute --config path"
+fi
+if [ -f "$PLIST" ] && plutil -lint "$PLIST" >/dev/null 2>&1; then
+    ok "generated LaunchAgent plist is valid"
+else
+    fail "generated LaunchAgent plist is valid"
+fi
+
 printf 'Tests: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

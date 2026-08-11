@@ -364,6 +364,12 @@ cmd_install() {
     [ -n "$CONFIG_FILE" ] && [ -f "$CONFIG_FILE" ] \
         || die "No config file. Create ~/.config/$PROGNAME/config (or pass --config) before installing the service."
     case "$CONFIG_FILE" in *$'\n'*|*$'\r'*) die "--config path must not contain newlines.";; esac
+    # launchd starts the agent with / as its working directory, so a relative
+    # --config path would not be found at login: store it as an absolute path.
+    case "$CONFIG_FILE" in
+        /*) ;;
+        *) CONFIG_FILE="$(cd "$(dirname "$CONFIG_FILE")" && pwd -P)/$(basename "$CONFIG_FILE")" ;;
+    esac
 
     local self plist logfile e_self e_config e_logfile
     self="$(resolve_self)"
