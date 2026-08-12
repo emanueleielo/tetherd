@@ -74,6 +74,12 @@ assert_output_contains "COMMAND=run" "command defaults to run" \
 
 # --- Config validation (exits before any network action) -------------------
 assert_status 1 "run without SSID fails" tetherd run
+# validate_config is called directly so a regression can never reach the run loop.
+for setting in INTERVAL=0 INTERVAL=abc INTERVAL= PING_TIMEOUT=0 FAIL_THRESHOLD=0 FAIL_THRESHOLD=abc; do
+    assert_status 1 "validate_config rejects $setting" in_tetherd "$setting; validate_config"
+done
+assert_status 0 "validate_config accepts defaults" in_tetherd "validate_config"
+assert_status 0 "validate_config accepts INTERVAL=10" in_tetherd "INTERVAL=10; validate_config"
 
 # --- Config file permission policy ----------------------------------------
 CONF="$SCRATCH/conf"

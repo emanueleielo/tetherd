@@ -267,10 +267,17 @@ _log_reconnect() {
     log "Reconnected via $method (now on \"$net\")."
 }
 
+# Die unless $2 is an integer >= 1. Zero is not allowed: INTERVAL=0 would make
+# the loop spin with no delay, and PING_TIMEOUT=0 makes every probe fail.
+_require_positive_int() {
+    case "$2" in ''|*[!0-9]*) die "$1 must be a positive integer";; esac
+    [ "$2" -ge 1 ] || die "$1 must be a positive integer"
+}
+
 validate_config() {
-    case "$INTERVAL"       in ''|*[!0-9]*) die "INTERVAL must be a positive integer";; esac
-    case "$PING_TIMEOUT"   in ''|*[!0-9]*) die "PING_TIMEOUT must be a positive integer";; esac
-    case "$FAIL_THRESHOLD" in ''|*[!0-9]*) die "FAIL_THRESHOLD must be a positive integer";; esac
+    _require_positive_int INTERVAL "$INTERVAL"
+    _require_positive_int PING_TIMEOUT "$PING_TIMEOUT"
+    _require_positive_int FAIL_THRESHOLD "$FAIL_THRESHOLD"
     case "$INTERFACE" in
         en[0-9]|en[0-9][0-9]|utun[0-9]*|utun[0-9][0-9]*|bridge[0-9]*) ;;
         *) die "INTERFACE must be a valid macOS network device name (e.g. en0)";;
@@ -483,7 +490,6 @@ main() {
     prescan_config "$@"
     load_config
     parse_args "$@"
-    [ "${FAIL_THRESHOLD}" -ge 1 ] 2>/dev/null || FAIL_THRESHOLD=1
 
     case "$COMMAND" in
         run)          cmd_run ;;
