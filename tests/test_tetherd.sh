@@ -142,5 +142,25 @@ else
     fail "generated LaunchAgent plist is valid"
 fi
 
+# --- install.sh does not use sudo for a user-writable, missing BINDIR -------
+cat >"$STUB/sudo" <<'STUBEOF'
+#!/bin/sh
+echo "sudo was called" >&2
+exit 1
+STUBEOF
+chmod +x "$STUB/sudo"
+mkdir -p "$SCRATCH/home2"
+if PATH="$STUB:$PATH" HOME="$SCRATCH/home2" PREFIX="$SCRATCH/prefix" \
+    "$ROOT/install.sh" >/dev/null 2>&1 && [ -x "$SCRATCH/prefix/bin/tetherd" ]; then
+    ok "install.sh creates a missing user-writable BINDIR without sudo"
+else
+    fail "install.sh creates a missing user-writable BINDIR without sudo"
+fi
+if [ "$(stat -f '%Lp' "$SCRATCH/home2/.config/tetherd/config" 2>/dev/null)" = "600" ]; then
+    ok "install.sh seeds a private (0600) config"
+else
+    fail "install.sh seeds a private (0600) config"
+fi
+
 printf 'Tests: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

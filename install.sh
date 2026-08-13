@@ -34,9 +34,19 @@ choose_bindir() {
     echo "$HOME/.local/bin"
 }
 
+# Closest directory that already exists (BINDIR itself, or the ancestor that
+# `mkdir -p` would create it under).
+nearest_existing_dir() {
+    local d="$1"
+    while [ ! -d "$d" ]; do d="$(dirname "$d")"; done
+    printf '%s\n' "$d"
+}
+
 BINDIR="$(choose_bindir)"
 SUDO=""
-if [ ! -w "$BINDIR" ] || { [ ! -d "$BINDIR" ] && [ ! -w "$(dirname "$BINDIR")" ]; }; then
+# Only escalate when we genuinely cannot write there; a not-yet-created
+# ~/.local/bin must be created as the user, not as root.
+if [ ! -w "$(nearest_existing_dir "$BINDIR")" ]; then
     SUDO="sudo"
 fi
 
