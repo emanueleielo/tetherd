@@ -3,8 +3,8 @@
 # tetherd uninstaller.
 #
 # Removes the LaunchAgent (if installed) and the `tetherd` executable.
-# Your config file (~/.config/tetherd/config) is left in place unless you
-# pass --purge.
+# Your config file (~/.config/tetherd/config), logs and the Keychain password
+# are left in place unless you pass --purge.
 #
 set -euo pipefail
 
@@ -30,6 +30,16 @@ if [ "$PURGE" -eq 1 ]; then
     rm -rf "$HOME/.config/$PROGNAME"
     rm -f "$HOME/Library/Logs/$PROGNAME.log"
     echo "Purged config and logs."
+    # Also delete the hotspot password(s) saved by `tetherd set-password`
+    # (Keychain service "tetherd", one item per SSID).
+    if command -v security >/dev/null 2>&1; then
+        removed=0
+        while [ "$removed" -lt 100 ] \
+            && security delete-generic-password -s "$PROGNAME" >/dev/null 2>&1; do
+            removed=$((removed + 1))
+        done
+        [ "$removed" -eq 0 ] || echo "Removed $removed Keychain password(s)."
+    fi
 else
     echo "Config kept at ~/.config/$PROGNAME (use --purge to remove)."
 fi
