@@ -54,12 +54,12 @@ tetherd runs a simple loop:
   - **System Settings → Wi-Fi → "Ask to join hotspots" set to _Automatic_.**
 
 No third-party dependencies — tetherd only uses tools that ship with macOS
-(`networksetup`, `ping`, `security`, `launchctl`).
+(`networksetup`, `ping`, `ifconfig`, `ipconfig`, `security`, `launchctl`).
 
 ## Install
 
 ```sh
-git clone https://github.com/emanuele-ielo/tetherd.git
+git clone https://github.com/emanueleielo/tetherd.git
 cd tetherd
 ./install.sh
 ```
@@ -99,6 +99,9 @@ environment → CLI flags.**
 Plain shell assignments. Searched in `~/.config/tetherd/config`, then
 `/usr/local/etc/tetherd/config`, then `/opt/homebrew/etc/tetherd/config`.
 
+The file is sourced as shell code, so tetherd ignores it (with a warning) unless
+it is owned by you and not group- or world-writable — `chmod 600` it.
+
 ```sh
 SSID="My iPhone"   # required: your hotspot's name
 #PASSWORD=""                # optional: prefer `tetherd set-password` instead
@@ -131,19 +134,27 @@ the config file and are overridden by CLI flags.
 You have three options, from most to least secure:
 
 1. **Keychain (recommended):** `tetherd set-password` stores it in your login
-   Keychain. Nothing sensitive is ever written to disk in plain text.
+   Keychain (macOS's `security` tool prompts for it, so it never appears on a
+   command line). Nothing sensitive is ever written to disk in plain text.
 2. **Config file:** set `PASSWORD="..."` in `~/.config/tetherd/config` and
    `chmod 600` the file.
 3. **CLI flag:** `--password "..."` (visible in your shell history and process
    list — avoid for anything but a quick test).
 
+> Note: whichever option you use, macOS's `networksetup` only accepts the Wi-Fi
+> password as a command-line argument, so while tetherd is re-joining the
+> hotspot the password is briefly visible in the process list (`ps`) to other
+> users of the same Mac.
+
 ### CLI flags
 
 ```
---ssid <name>        --interface <dev>     --config <file>
---password <pass>    --interval <secs>     --quiet
---ping-host <host>   --ping-timeout <secs>
+--ssid <name>        --interface <dev>       --config <file>
+--password <pass>    --interval <secs>       --quiet
+--ping-host <host>   --ping-timeout <secs>   --fail-threshold <n>
 ```
+
+`INTERVAL`, `PING_TIMEOUT` and `FAIL_THRESHOLD` must be integers >= 1.
 
 ## Commands
 
@@ -200,13 +211,13 @@ tetherd is honest about what it can and can't do:
 
 ```sh
 ./uninstall.sh            # removes the binary and LaunchAgent, keeps config
-./uninstall.sh --purge    # also remove config and logs
+./uninstall.sh --purge    # also remove config, logs and the Keychain password
 ```
 
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md). In short: keep it dependency-free,
-run `make check` and `make lint`, and update the docs.
+run `make check`, `make lint` and `make test`, and update the docs.
 
 ## License
 

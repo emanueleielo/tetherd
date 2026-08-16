@@ -13,12 +13,15 @@ Before opening a pull request:
 ```sh
 make check   # bash -n syntax check on all scripts
 make lint    # shellcheck (install with: brew install shellcheck)
+make test    # offline test suite (macOS; never touches Wi-Fi)
 ```
 
 ## Guidelines
 
 - Keep it dependency-free: rely only on tools shipped with macOS
-  (`networksetup`, `ping`, `security`, `launchctl`).
+  (`networksetup`, `ping`, `ifconfig`, `ipconfig`, `security`, `launchctl`).
+- Tests must stay offline: stub `security`, `launchctl` and `sudo` via `PATH`,
+  call helpers by sourcing `bin/tetherd`, and never reach `cmd_run`'s loop.
 - Match the existing style: clear function names, comments that explain *why*,
   and `log`/`warn`/`err`/`die` for all output.
 - Update `README.md` and `CHANGELOG.md` when behavior changes.
